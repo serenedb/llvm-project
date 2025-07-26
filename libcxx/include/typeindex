@@ -71,7 +71,7 @@ class type_index {
   const type_info* __t_;
 
 public:
-  type_index(const type_info& __y) _NOEXCEPT : __t_(&__y) {}
+  _LIBCPP_CONSTEXPR type_index(const type_info& __y) _NOEXCEPT : __t_(&__y) {}
 
   bool operator==(const type_index& __y) const _NOEXCEPT { return *__t_ == *__y.__t_; }
 #  if _LIBCPP_STD_VER <= 17
