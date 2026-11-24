@@ -1088,6 +1088,10 @@ private:
 #else
     typename R::link_reg_t pc = this->getReg(UNW_REG_IP);
 #endif
+    // The IP of a frame a signal interrupted is the next instruction to run,
+    // not a return address, so the CFI row starting at it applies.
+    if (_isSignalFrame)
+      ++pc;
     return DwarfInstructions<A, R>::stepWithDwarf(
         _addressSpace, pc, (pint_t)_info.unwind_info, _registers,
         _isSignalFrame, stage2);
