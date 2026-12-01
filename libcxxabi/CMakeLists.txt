@@ -4,7 +4,7 @@
 # Setup Project
 #===============================================================================
 
-cmake_minimum_required(VERSION 3.31.0)
+cmake_minimum_required(VERSION 3.28)
 
 # GCC 16's module scanning redirects standard header includes to libstdc++
 # headers, which fails when using libc++ headers.
