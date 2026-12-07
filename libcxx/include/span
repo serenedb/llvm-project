@@ -82,6 +82,8 @@ public:
         constexpr span(const array<value_type, N>& arr) noexcept;
     template<class R>
       constexpr explicit(Extent != dynamic_extent) span(R&& r);
+    constexpr explicit(extent != dynamic_extent) span(std::initializer_list<value_type> il)
+      requires(is_const_v<element_type> && !is_same_v<value_type, bool>);
     constexpr span(const span& other) noexcept = default;
     template <class OtherElementType, size_t OtherExtent>
         constexpr explicit(Extent != dynamic_extent) span(const span<OtherElementType, OtherExtent>& s) noexcept;
@@ -177,6 +179,7 @@ template<class R>
 #  include <__type_traits/remove_reference.h>
 #  include <__type_traits/type_identity.h>
 #  include <__utility/forward.h>
+#  include <initializer_list>
 #  include <stdexcept>
 #  include <version>
 
@@ -251,6 +254,13 @@ public:
   template <size_t _Sz = _Extent>
     requires(_Sz == 0)
   constexpr span() noexcept : __data_{nullptr} {}
+
+  _LIBCPP_HIDE_FROM_ABI constexpr explicit span(initializer_list<value_type> __il)
+    requires(is_const_v<element_type> && !is_same_v<value_type, bool>)
+      : __data_{__il.begin()} {
+    _LIBCPP_ASSERT_VALID_INPUT_RANGE(
+        _Extent == __il.size(), "Size mismatch in span's constructor _Extent != __il.size().");
+  }
 
   constexpr span(const span&) noexcept            = default;
   constexpr span& operator=(const span&) noexcept = default;
@@ -420,6 +430,10 @@ public:
 
   // [span.cons], span constructors, copy, assignment, and destructor
   constexpr span() noexcept : __data_{nullptr}, __size_{0} {}
+
+  _LIBCPP_HIDE_FROM_ABI constexpr span(initializer_list<value_type> __il)
+    requires(is_const_v<element_type> && !is_same_v<value_type, bool>)
+      : __data_{__il.begin()}, __size_{__il.size()} {}
 
   constexpr span(const span&) noexcept            = default;
   constexpr span& operator=(const span&) noexcept = default;
