@@ -33,11 +33,20 @@
 #if defined(_LIBUNWIND_TARGET_LINUX) &&                                        \
     (defined(_LIBUNWIND_TARGET_AARCH64) || defined(_LIBUNWIND_TARGET_RISCV) || \
      defined(_LIBUNWIND_TARGET_S390X))
+#define _LIBUNWIND_CHECK_LINUX_SIGRETURN 1
+#endif
+
+#if defined(_LIBUNWIND_TARGET_LINUX) &&                                        \
+    (defined(_LIBUNWIND_TARGET_X86_64) || defined(_LIBUNWIND_TARGET_AARCH64))
+#define _LIBUNWIND_CHECK_LINUX_PLT 1
+#endif
+
+#if defined(_LIBUNWIND_CHECK_LINUX_SIGRETURN) ||                               \
+    defined(_LIBUNWIND_CHECK_LINUX_PLT)
 #include <errno.h>
 #include <signal.h>
 #include <sys/syscall.h>
 #include <unistd.h>
-#define _LIBUNWIND_CHECK_LINUX_SIGRETURN 1
 #endif
 
 #include "AddressSpace.hpp"
@@ -991,7 +1000,6 @@ private:
     R dummy;
     return stepThroughSigReturn(dummy);
   }
-  bool isReadableAddr(const pint_t addr) const;
 #if defined(_LIBUNWIND_TARGET_AARCH64)
   bool setInfoForSigReturn(Registers_arm64 &);
   int stepThroughSigReturn(Registers_arm64 &);
@@ -1013,6 +1021,36 @@ private:
 #elif defined(_LIBUNWIND_TARGET_HAIKU)
   bool setInfoForSigReturn();
   int stepThroughSigReturn();
+#endif
+
+#if defined(_LIBUNWIND_CHECK_LINUX_SIGRETURN) ||                               \
+    defined(_LIBUNWIND_CHECK_LINUX_PLT)
+  bool isReadableAddr(const pint_t addr) const;
+#endif
+
+#if defined(_LIBUNWIND_CHECK_LINUX_PLT)
+  bool setInfoForPltEntry(pint_t pc) {
+    R dummy;
+    return setInfoForPltEntry(pc, dummy);
+  }
+  int stepThroughPltEntry() {
+    R dummy;
+    return stepThroughPltEntry(dummy);
+  }
+#if defined(_LIBUNWIND_TARGET_X86_64)
+  bool setInfoForPltEntry(pint_t pc, Registers_x86_64 &);
+  int stepThroughPltEntry(Registers_x86_64 &);
+#endif
+#if defined(_LIBUNWIND_TARGET_AARCH64)
+  bool setInfoForPltEntry(pint_t pc, Registers_arm64 &);
+  int stepThroughPltEntry(Registers_arm64 &);
+#endif
+  template <typename Registers> bool setInfoForPltEntry(pint_t, Registers &) {
+    return false;
+  }
+  template <typename Registers> int stepThroughPltEntry(Registers &) {
+    return UNW_STEP_END;
+  }
 #endif
 
 #if defined(_LIBUNWIND_SUPPORT_DWARF_UNWIND)
@@ -1324,6 +1362,9 @@ private:
 #if defined(_LIBUNWIND_CHECK_LINUX_SIGRETURN) ||                               \
     defined(_LIBUNWIND_TARGET_HAIKU)
   bool             _isSigReturn = false;
+#endif
+#if defined(_LIBUNWIND_CHECK_LINUX_PLT)
+  bool _isPltEntry = false;
 #endif
 };
 
@@ -2562,6 +2603,9 @@ void UnwindCursor<A, R>::setInfoBasedOnIPRegister(bool isReturnAddress) {
     defined(_LIBUNWIND_TARGET_HAIKU)
   _isSigReturn = false;
 #endif
+#if defined(_LIBUNWIND_CHECK_LINUX_PLT)
+  _isPltEntry = false;
+#endif
 
   pint_t pc = static_cast<pint_t>(this->getReg(UNW_REG_IP));
 #if defined(_LIBUNWIND_ARM_EHABI)
@@ -2689,9 +2733,81 @@ void UnwindCursor<A, R>::setInfoBasedOnIPRegister(bool isReturnAddress) {
     return;
 #endif
 
+#if defined(_LIBUNWIND_CHECK_LINUX_PLT)
+  // Linkers emit no unwind info for PLT entries, and a signal can interrupt a
+  // thread in one. Only a frame whose IP is not a return address can be there.
+  if ((!isReturnAddress || _isSignalFrame) && setInfoForPltEntry(pc))
+    return;
+#endif
+
   // no unwind info, flag that we can't reliably unwind
   _unwindInfoMissing = true;
 }
+
+#if defined(_LIBUNWIND_CHECK_LINUX_PLT) && defined(_LIBUNWIND_TARGET_X86_64)
+template <typename A, typename R>
+bool UnwindCursor<A, R>::setInfoForPltEntry(pint_t pc, Registers_x86_64 &) {
+  // A PLT entry is jmp *slot(%rip); push $index; jmp header. The jmp through
+  // the slot is the only instruction that runs once the slot is bound.
+  if (!isReadableAddr(pc) || !isReadableAddr(pc + 8))
+    return false;
+  const auto *code = reinterpret_cast<const uint8_t *>(pc);
+  if (code[0] != 0xff || code[1] != 0x25 || code[6] != 0x68 || code[11] != 0xe9)
+    return false;
+  _info = {};
+  _info.start_ip = pc;
+  _info.end_ip = pc + 16;
+  _isPltEntry = true;
+  return true;
+}
+
+template <typename A, typename R>
+int UnwindCursor<A, R>::stepThroughPltEntry(Registers_x86_64 &) {
+  // The entry runs before its target's prologue: the return address is on top
+  // of the stack, and no register is saved.
+  const pint_t sp = _registers.getSP();
+  _registers.setIP(_addressSpace.get64(sp));
+  _registers.setSP(sp + 8);
+  _isSignalFrame = false;
+  return UNW_STEP_SUCCESS;
+}
+#endif
+
+#if defined(_LIBUNWIND_CHECK_LINUX_PLT) && defined(_LIBUNWIND_TARGET_AARCH64)
+template <typename A, typename R>
+bool UnwindCursor<A, R>::setInfoForPltEntry(pint_t pc, Registers_arm64 &) {
+  // A PLT entry is adrp x16; ldr x17, [x16, ...]; add x16, x16, ...; br x17,
+  // after a bti c in a BTI PLT, and pc may be at any of these instructions.
+  const auto word = [this](pint_t addr) { return _addressSpace.get32(addr); };
+  const auto isEntry = [&](pint_t start) {
+    return isReadableAddr(start) && isReadableAddr(start + 8) &&
+           (word(start) & 0x9f00001f) == 0x90000010 &&
+           (word(start + 4) & 0xffc003ff) == 0xf9400211 &&
+           (word(start + 8) & 0xffc003ff) == 0x91000210 &&
+           word(start + 12) == 0xd61f0220;
+  };
+  if (!isReadableAddr(pc))
+    return false;
+  bool found = word(pc) == 0xd503245f && isEntry(pc + 4);
+  for (pint_t back = 0; !found && back <= 12 && back <= pc; back += 4)
+    found = isEntry(pc - back);
+  if (!found)
+    return false;
+  _info = {};
+  _info.start_ip = pc;
+  _info.end_ip = pc + 4;
+  _isPltEntry = true;
+  return true;
+}
+
+template <typename A, typename R>
+int UnwindCursor<A, R>::stepThroughPltEntry(Registers_arm64 &) {
+  // The entry leaves the stack and the link register as its caller set them.
+  _registers.setIP(_registers.getRegister(UNW_AARCH64_LR));
+  _isSignalFrame = false;
+  return UNW_STEP_SUCCESS;
+}
+#endif
 
 #if defined(_LIBUNWIND_CHECK_LINUX_SIGRETURN) &&                               \
     defined(_LIBUNWIND_TARGET_AARCH64)
@@ -2991,6 +3107,11 @@ template <typename A, typename R> int UnwindCursor<A, R>::step(bool stage2) {
     result = this->stepThroughSigReturn();
   } else
 #endif
+#if defined(_LIBUNWIND_CHECK_LINUX_PLT)
+  if (_isPltEntry) {
+    result = this->stepThroughPltEntry();
+  } else
+#endif
   {
 #if defined(_LIBUNWIND_SUPPORT_COMPACT_UNWIND)
     result = this->stepWithCompactEncoding(stage2);
@@ -3035,7 +3156,8 @@ bool UnwindCursor<A, R>::getFunctionName(char *buf, size_t bufLen,
                                          buf, bufLen, offset);
 }
 
-#if defined(_LIBUNWIND_CHECK_LINUX_SIGRETURN)
+#if defined(_LIBUNWIND_CHECK_LINUX_SIGRETURN) ||                               \
+    defined(_LIBUNWIND_CHECK_LINUX_PLT)
 template <typename A, typename R>
 bool UnwindCursor<A, R>::isReadableAddr(const pint_t addr) const {
   // We use SYS_rt_sigprocmask, inspired by Abseil's AddressIsReadable.
